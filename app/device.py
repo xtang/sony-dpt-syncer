@@ -122,7 +122,7 @@ class DeviceClient:
             response.close()
         return destination
 
-    def upload(self, path, folder):
+    def upload(self, path, folder, exclusive=False):
         folder = str(folder).strip().rstrip("/")
         if PurePosixPath(folder).parts[0:1] != ("Document",) or ".." in PurePosixPath(folder).parts:
             raise ValueError("设备目录必须位于 Document 下")
@@ -136,10 +136,20 @@ class DeviceClient:
             except ResolveObjectFailed:
                 pass
             else:
+                if exclusive:
+                    # A renamed second copy would be a duplicate; the caller decides what the existing file is.
+                    raise DeviceError("设备上已有同名文件，未重复上传："+remote)
                 remote = folder+"/"+Path(name).stem+datetime.now().strftime("_%Y%m%d_%H%M%S_")+uuid.uuid4().hex[:6]+".pdf"
             device.upload_file(str(path), remote)
             info = device.list_document_info(remote)
             return info
+
+    def document_info(self, device, path):
+        try:
+            info = device.list_document_info(path)
+        except ResolveObjectFailed:
+            return None
+        return info if info.get("entry_type", "document") == "document" else None
 
     def ensure_folder(self, device, path):
         path = folder_path(path)

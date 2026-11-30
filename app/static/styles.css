@@ -287,6 +287,10 @@ td .row { gap: 6px; }
 .daily-markdown h3 { margin: 24px 0 10px; }
 .daily-markdown p { margin: 10px 0; }
 .daily-sources { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.sheet-box { max-width: 900px; margin: 18px 0 0; padding-top: 4px; border-top: 1px solid var(--hair); }
+.sheet-box h3 { margin: 12px 0 4px; }
+.sheet-box .row { margin: 8px 0; }
+.sheet-box p { margin: 6px 0; }
 .daily-sources button { white-space: normal; text-align: left; }
 .topic-row { display: flex; justify-content: space-between; padding: 9px 0; border-top: 1px solid var(--hair); font-size: 13px; }
 .topic-row span:last-child { color: var(--muted); }

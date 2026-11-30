@@ -80,7 +80,7 @@ async function refreshState() {
     for (const item of app.jobs) {
       if (['complete','error','interrupted'].includes(item.status) && !state.seenJobs.has(item.id) && state.initialized) {
         toast(item.message, item.status !== 'complete');
-        if (['mkdir','move'].includes(item.kind) || (item.status === 'complete' && ['inventory','sync','upload'].includes(item.kind))) inventoryChanged = true;
+        if (['mkdir','move'].includes(item.kind) || (item.status === 'complete' && ['inventory','sync','upload','morning_sheet'].includes(item.kind))) inventoryChanged = true;
         if (item.status === 'complete' && item.kind === 'move') state.fileSelection.clear();
         if (item.status === 'complete' && item.kind === 'mkdir' && !$('#move-target').value) {
           try { $('#move-target').value = JSON.parse(item.result).path || ''; } catch (_) { /* A completed job may have no path. */ }
@@ -98,7 +98,7 @@ async function refreshState() {
 }
 function fillSettings(settings) {
   const form = $('#settings-form');
-  for (const key of ['device_address','upload_folder','model_base_url','model_name','sync_interval','sync_clock','auto_sync','auto_analyze','daily_summary_enabled','daily_summary_time','daily_summary_timezone']) {
+  for (const key of ['device_address','upload_folder','model_base_url','model_name','sync_interval','sync_clock','auto_sync','auto_analyze','daily_summary_enabled','daily_summary_time','daily_summary_timezone','morning_sheet_enabled','morning_sheet_folder','morning_sheet_focus']) {
     const field = form.elements.namedItem(key);
     if (field.type === 'checkbox') field.checked = settings[key]; else field.value = settings[key] ?? '';
   }
@@ -106,8 +106,8 @@ function fillSettings(settings) {
 async function saveSettings() {
   const form = $('#settings-form');
   const values = {};
-  for (const key of ['device_address','upload_folder','model_base_url','model_name','sync_interval','daily_summary_time','daily_summary_timezone']) values[key] = form.elements.namedItem(key).value.trim();
-  for (const key of ['sync_clock','auto_sync','auto_analyze','daily_summary_enabled']) values[key] = form.elements.namedItem(key).checked;
+  for (const key of ['device_address','upload_folder','model_base_url','model_name','sync_interval','daily_summary_time','daily_summary_timezone','morning_sheet_folder','morning_sheet_focus']) values[key] = form.elements.namedItem(key).value.trim();
+  for (const key of ['sync_clock','auto_sync','auto_analyze','daily_summary_enabled','morning_sheet_enabled']) values[key] = form.elements.namedItem(key).checked;
   const key = form.elements.namedItem('model_api_key').value.trim();
   if (key || form.elements.namedItem('clear_api_key').checked) values.model_api_key = form.elements.namedItem('clear_api_key').checked ? '' : key;
   const settings = await api('/api/settings', values);
@@ -407,7 +407,23 @@ function summaryMarkdown(text) {
     return `<p>${esc(block).replace(/\n/g,'<br>')}</p>`;
   }).join('');
 }
-function renderDailySummary(row, queued=false) {
+const sheetLabels={waiting:'等待发送到阅读器',sending:'发送中，结果待核对',delivered:'已送达阅读器',conflict:'需要处理：阅读器上有同名文件',stale:'次日未能送达，已停止自动发送'};
+function sheetHTML(row, busy=false) {
+  if (row?.status!=='ready') return '';
+  const sheet=row.sheet;
+  if (!sheet) return `<section class="sheet-box"><h3>晨间练习</h3><p class="helper">这一天还没有晨间练习。可以根据这份总结出题，生成 PDF 并发送到阅读器。</p><button class="button quiet small" data-action="build-sheet" data-summary="${Number(row.id)}" ${busy?'disabled':''}>生成并发送到阅读器</button>${busy?'<p class="helper" role="status">正在排队或处理，完成后会自动更新。</p>':''}</section>`;
+  const building=sheet.drill_status==='building', delivered=sheet.delivery==='delivered';
+  const drill=building?'练习题生成中':sheet.drill_status==='ready'?`${Array.isArray(sheet.drill)?sheet.drill.length:0} 道练习题`:'练习题未能生成，只包含总结';
+  const where=delivered?[sheet.remote_path,sheet.delivered_at?fmt(sheet.delivered_at,true):''].filter(Boolean).join(' · '):'';
+  let html=`<section class="sheet-box"><h3>晨间练习</h3><p class="helper">${esc(drill)} · ${esc(sheetLabels[sheet.delivery] || sheet.delivery)}${where?' · '+esc(where):''}</p>`;
+  if (sheet.drill_error) html+=`<p class="helper">练习题未生成的原因：${esc(sheet.drill_error)}</p>`;
+  if (sheet.error && !delivered) html+=`<p class="error-text">${esc(sheet.error)}</p>`;
+  html+=`<div class="row wrap">${building?'':`<a class="button quiet small" href="/api/morning-sheets/${Number(sheet.id)}/download" download>下载 PDF</a>`}${delivered?'':`<button class="button primary small" data-action="send-sheet" data-sheet="${Number(sheet.id)}" ${busy || building?'disabled':''}>${sheet.delivery==='waiting'?'立即发送到阅读器':'发送到阅读器'}</button>`}</div>`;
+  if (busy) html+='<p class="helper" role="status">正在排队或发送，完成后会自动更新。</p>';
+  else if (['waiting','sending'].includes(sheet.delivery)) html+=`<p class="helper">${state.app?.settings?.morning_sheet_enabled?'阅读器休眠时，会在它联网后自动发送；次日结束后停止自动发送。':'自动发送已关闭，可以手动发送。'}每份只发送一次，发送前会先检查阅读器上是否已有这份文件。</p>`;
+  return html+'</section>';
+}
+function renderDailySummary(row, queued=false, sheetBusy=false) {
   dailyZone=row?.timezone || null;
   const complete=row && ['ready','empty'].includes(row.status);
   $('#generate-daily').disabled=Boolean(complete || queued || row?.status==='running');
@@ -415,7 +431,7 @@ function renderDailySummary(row, queued=false) {
   let html='<p class="helper">这一天还没有总结。可以手动生成，或开启每日定时总结。</p>';
   if (row) {
     html=`<p class="helper">${esc(row.study_date)} · ${esc(row.timezone)} · ${Number(row.note_count)} 条笔记 · ${esc(dailyLabels[row.status] || row.status)}</p>`;
-    if (complete) html+=`<a class="button quiet small" href="/api/daily-summaries/${Number(row.id)}/download" download>下载 Markdown</a><article class="daily-markdown">${summaryMarkdown(row.markdown)}</article>`+
+    if (complete) html+=`<a class="button quiet small" href="/api/daily-summaries/${Number(row.id)}/download" download>下载 Markdown</a>${sheetHTML(row,sheetBusy)}<article class="daily-markdown">${summaryMarkdown(row.markdown)}</article>`+
       (row.sources.length?`<details><summary>打开来源笔记（${row.sources.length}）</summary><div class="daily-sources">${row.sources.map(source=>`<button class="button quiet small" data-goto-note="${Number(source.id)}">${esc(source.document)} · P${Number(source.page)} · ${esc(source.title)}</button>`).join('')}</div></details>`:'');
     else if (row.status==='error') html+=`<p class="error-text">${esc(row.error)}</p><p class="helper">请检查模型设置后重试；已生成的其他日期不受影响。</p>`;
   }
@@ -436,8 +452,8 @@ async function loadDailySummaries() {
   const options='<option value="">最近 60 份总结</option>'+data.items.map(item=>`<option value="${Number(item.id)}">${esc(item.study_date)} · ${esc(item.timezone)} · ${esc(dailyLabels[item.status])}</option>`).join('');
   if ($('#daily-history').innerHTML!==options) $('#daily-history').innerHTML=options;
   $('#daily-history').value=String(dailySelected || data.selected?.id || '');
-  const queued=state.app?.jobs?.some(item=>item.kind==='daily_summary' && ['queued','running'].includes(item.status));
-  renderDailySummary(row,queued && !['ready','empty'].includes(row?.status));
+  const active=kinds=>state.app?.jobs?.some(item=>kinds.includes(item.kind) && ['queued','running'].includes(item.status));
+  renderDailySummary(row,active(['daily_summary']) && !['ready','empty'].includes(row?.status),active(['morning_sheet','morning_sheet_build']));
 }
 
 document.addEventListener('click', async event => {
@@ -479,6 +495,12 @@ document.addEventListener('click', async event => {
         finally { await loadDailySummaries(); }
         return;
       }
+      case 'send-sheet':
+      case 'build-sheet':
+        button.disabled=true;
+        try { await job(button.dataset.action==='send-sheet'?`/api/morning-sheets/${Number(button.dataset.sheet)}/send`:`/api/daily-summaries/${Number(button.dataset.summary)}/sheet`); }
+        finally { await loadDailySummaries(); }
+        return;
       case 'sync':
         if (!state.app?.settings.sync_folders?.length) { toast('请先选择同步文件夹'); return await changeView('files'); }
         return await job('/api/sync');

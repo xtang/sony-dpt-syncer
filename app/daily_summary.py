@@ -114,11 +114,15 @@ class DailySummaries:
             self.store.execute('UPDATE daily_summaries SET status=?,markdown=?,updated_at=? WHERE id=?',
                                ('ready' if sources else 'empty', header+limitation+body+references, now(), identifier))
             self.store.event('daily_summary', f'{day} 的学习总结已保存，共 {len(sources)} 条笔记')
-            return {'message': f'{day} 的学习总结已保存', 'summary_id': identifier}
         except Exception as error:
             self.store.execute("UPDATE daily_summaries SET status='error',error=?,updated_at=? WHERE id=?",
                                (self.service.safe_error(error), now(), identifier))
             raise
+        result = {'message': f'{day} 的学习总结已保存', 'summary_id': identifier}
+        if sources:
+            # The morning sheet's drill runs in this same job, after the summary is safely saved.
+            result.update(self.service.sheets.attach(identifier))
+        return result
 
     def listing(self, day=None):
         zone = self.service.settings()['daily_summary_timezone']
@@ -129,11 +133,11 @@ class DailySummaries:
             ORDER BY study_date DESC,id DESC LIMIT 60''')
         return dict(items=items, selected=self.public(self.record(day, zone)), yesterday=yesterday, timezone=zone)
 
-    @staticmethod
-    def public(row):
+    def public(self, row):
         if row is None:
             return None
         row = dict(row)
         row['sources'] = [dict(id=item['id'], document=item['document'], page=item['page'], title=item['title'])
                           for item in json.loads(row['sources'])]
+        row['sheet'] = self.service.sheets.public(row['id'])
         return row
