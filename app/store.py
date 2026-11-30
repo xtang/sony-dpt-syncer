@@ -90,6 +90,14 @@ CREATE TABLE IF NOT EXISTS daily_summaries (
  attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
  UNIQUE(study_date,timezone)
 );
+CREATE TABLE IF NOT EXISTS morning_sheets (
+ id INTEGER PRIMARY KEY, summary_id INTEGER NOT NULL UNIQUE REFERENCES daily_summaries(id),
+ drill_status TEXT NOT NULL, drill TEXT NOT NULL DEFAULT '[]', drill_error TEXT NOT NULL DEFAULT '',
+ focus TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+ delivery TEXT NOT NULL DEFAULT 'waiting', remote_path TEXT NOT NULL DEFAULT '', document_id TEXT,
+ attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, delivered_at TEXT, error TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
 """
 
 
@@ -121,6 +129,9 @@ class Store:
             db.execute("UPDATE notes SET activity_at=COALESCE((SELECT created_at FROM answers WHERE id=notes.answer_id),first_seen) WHERE activity_at IS NULL")
             db.execute("UPDATE jobs SET status='interrupted',message='上次运行中断，可重新同步',updated_at=? WHERE status IN ('queued','running','waiting_pin')", (now(),))
             db.execute("UPDATE daily_summaries SET status='error',error='生成中断，可重试',updated_at=? WHERE status='running'", (now(),))
+            # A drill lost to a restart is not regenerated; the sheet goes out with the summary alone.
+            # Interrupted deliveries keep their state: the next attempt checks the reader before sending.
+            db.execute("UPDATE morning_sheets SET drill_status='error',drill_error='生成中断，晨间练习只包含总结',updated_at=? WHERE drill_status='building'", (now(),))
 
     @contextmanager
     def db(self):

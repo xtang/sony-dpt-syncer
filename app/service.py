@@ -20,11 +20,14 @@ from .store import Store, encode, now
 from .scope import folder_path, in_folders, normalize_folders
 from .paths import ROOT, database_path
 from .daily_summary import DailySummaries, summary_zone
+from .morning_sheet import MorningSheets
 
 DEFAULTS = dict(device_address="", sync_clock=True, auto_sync=True,
                 sync_interval=180, auto_analyze=True, model_base_url="", model_name="",
                 model_api_key="", upload_folder="Document/收件箱", sync_folders=[], last_sync=None,
-                daily_summary_enabled=False, daily_summary_time="05:00", daily_summary_timezone="Asia/Shanghai")
+                daily_summary_enabled=False, daily_summary_time="05:00", daily_summary_timezone="Asia/Shanghai",
+                morning_sheet_enabled=False, morning_sheet_folder="", morning_sheet_focus="")
+MODEL_JOBS = ("analyze", "model_test", "daily_summary", "morning_sheet_build")
 ANALYSIS_FIELDS = ("content_hash", "snapshot_id", "ignore_version", "transcript", "question", "anchor", "kind", "question_refs", "scope_status", "scope_version", "manual_transcript", "confirmation_stale")
 
 
@@ -59,6 +62,7 @@ class Service:
         self.device = DeviceClient(self.settings, auth_dir, relay)
         self.model = ModelClient(self.settings)
         self.daily = DailySummaries(self)
+        self.sheets = MorningSheets(self)
         self.tasks = queue.Queue()
         self.model_tasks = queue.Queue()
         self.note_lock = threading.RLock()
@@ -100,14 +104,20 @@ class Service:
             values["sync_folders"] = normalize_folders(values["sync_folders"])
         if "upload_folder" in values:
             values["upload_folder"] = folder_path(values["upload_folder"])
+        if values.get("morning_sheet_folder"):
+            values["morning_sheet_folder"] = folder_path(values["morning_sheet_folder"])
         if "daily_summary_time" in values and (not isinstance(values['daily_summary_time'], str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', values['daily_summary_time'])):
             raise ValueError('每日总结时间需要使用 HH:MM 格式')
         if "daily_summary_timezone" in values:
             summary_zone(values['daily_summary_timezone'])
-        for key in ("auto_sync", "sync_clock", "auto_analyze", "daily_summary_enabled"):
+        if "morning_sheet_focus" in values:
+            if not isinstance(values["morning_sheet_focus"], str) or len(values["morning_sheet_focus"].strip()) > 300:
+                raise ValueError("出题重点最多 300 个字")
+            values["morning_sheet_focus"] = values["morning_sheet_focus"].strip()
+        for key in ("auto_sync", "sync_clock", "auto_analyze", "daily_summary_enabled", "morning_sheet_enabled"):
             if key in values and not isinstance(values[key], bool):
                 raise ValueError("开关设置需要布尔值")
-        for key in ("model_name", "model_api_key", "model_base_url", "upload_folder"):
+        for key in ("model_name", "model_api_key", "model_base_url", "upload_folder", "morning_sheet_folder"):
             if key in values and (not isinstance(values[key], str) or len(values[key]) > 2000):
                 raise ValueError("设置内容过长或格式不正确")
         with self.note_lock, self.config_lock:
@@ -117,6 +127,14 @@ class Service:
                     updated["upload_folder"] = updated["sync_folders"][0]
                 elif "upload_folder" in values:
                     raise ValueError("上传目录需要位于已选择的同步文件夹内")
+            # The sheet must sit in a synced folder, so answers written on it come back as notes.
+            if updated["sync_folders"] and updated["morning_sheet_folder"] and not in_folders(updated["morning_sheet_folder"], updated["sync_folders"]):
+                if "sync_folders" in values:
+                    updated["morning_sheet_folder"] = updated["sync_folders"][0]
+                elif "morning_sheet_folder" in values:
+                    raise ValueError("晨间练习目录需要位于已选择的同步文件夹内")
+            if updated["morning_sheet_enabled"] and not updated["morning_sheet_folder"] and {"morning_sheet_enabled", "morning_sheet_folder"} & set(values):
+                raise ValueError("开启晨间练习前，请填写发送到的设备目录")
             self.config = updated
             self._write_settings()
             self._refresh_tracking()
@@ -215,14 +233,22 @@ class Service:
         key = (kind, str(argument) if kind in ("analyze", "pull", "upload", "mkdir") else "")
         if kind == 'daily_summary':
             key = (kind, argument['day']+'|'+argument['zone'])
+        elif kind == 'morning_sheet':
+            key = (kind, str(argument['id']))
+        elif kind == 'morning_sheet_build':
+            key = (kind, str(argument['summary_id']))
         with self.pending_lock:
             if key in self.pending:
                 return {"queued": False, "message": "同一任务正在处理中"}
             job = self.store.job(kind)
             self.pending.add(key)
-            work_queue = self.model_tasks if kind in ("analyze", "model_test", "daily_summary") else self.tasks
+            work_queue = self.model_tasks if kind in MODEL_JOBS else self.tasks
             work_queue.put((job, kind, argument, key))
         return {"queued": True, "job_id": job}
+
+    def queued(self, kind, value):
+        with self.pending_lock:
+            return (kind, str(value)) in self.pending
 
     def start(self):
         threading.Thread(target=self._worker, args=(self.tasks,), daemon=True, name="dpt-device").start()
@@ -236,6 +262,10 @@ class Service:
                 self.daily.tick()
             except Exception as error:
                 self.store.event('error', '每日总结调度失败：'+self.safe_error(error))
+            try:
+                self.sheets.tick()
+            except Exception as error:
+                self.store.event('error', '晨间练习调度失败：'+self.safe_error(error))
             self.stop_event.wait(30)
 
     def _scheduler(self):
@@ -275,6 +305,10 @@ class Service:
                     result = self.model.test()
                 elif kind == "daily_summary":
                     result = self.daily.generate(**argument)
+                elif kind == "morning_sheet_build":
+                    result = self.sheets.create(**argument)
+                elif kind == "morning_sheet":
+                    result = self.sheets.deliver(job=job, **argument)
                 elif kind == "pair":
                     result = self.pair(job)
                 else:
@@ -623,15 +657,15 @@ class Service:
             self.store.execute("UPDATE notes SET scope_conflicts='[]' WHERE id=?", (note["id"],))
         return conflicts
 
-    def upload(self, path, folder, job=None):
+    def upload(self, path, folder, job=None, exclusive=False):
         path = Path(path)
         try:
             # The sync scope may have changed while the upload waited in the queue.
             if not self.in_scope(folder):
                 raise ValueError("发送目录已不在同步范围内，请重新选择后再发送")
             if job:
-                self.store.update_job(job, message=f"上传 PDF 到 {folder}，同名文件会另存")
-            entry = self.device.upload(path, folder)
+                self.store.update_job(job, message=f"上传 PDF 到 {folder}"+("" if exclusive else "，同名文件会另存"))
+            entry = self.device.upload(path, folder, exclusive=exclusive)
             identifier = self.upsert_document(entry)
             # Read it back before calling an upload verified.
             result = self.sync(None, False, only=identifier)

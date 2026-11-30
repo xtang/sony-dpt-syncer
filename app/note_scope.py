@@ -69,10 +69,14 @@ def scoped_source(note):
     source, anchor = note.get("source_text", ""), note.get("anchor", "").strip()
     if not anchor:
         return ""
-    position = source.find(anchor)
+    position, length = source.find(anchor), len(anchor)
     if position < 0:
-        return ""  # Recognised anchor is supplied separately, not passed off as PDF text.
-    return source[max(0, position-500):position+len(anchor)+800][:5000]
+        # Extracted text breaks wrapped lines and option rows; spacing alone must not hide the anchor.
+        match = re.search(r"\s*".join(map(re.escape, re.sub(r"\s+", "", anchor)[:1000])), source)
+        if not match:
+            return ""  # Recognised anchor is supplied separately, not passed off as PDF text.
+        position, length = match.start(), match.end()-match.start()
+    return source[max(0, position-500):position+length+800][:5000]
 
 
 def scope_answer(answer, note):

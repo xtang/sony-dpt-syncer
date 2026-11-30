@@ -16,6 +16,7 @@ from pypdf import PdfReader
 from .bootstrap import relocate
 from .paths import database_path, default_data_dir
 from .service import ROOT, Service
+from .sheet_pdf import sheet_filename
 from .web_auth import WebAuth
 from .scope import folder_path, in_folders
 from .env import load_env
@@ -227,6 +228,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_bytes(row['markdown'].encode(), 'text/markdown; charset=utf-8',
                                            attachment='study-summary-'+row['study_date']+'.md')
                 return self.json(self.service.daily.public(row))
+            match = re.fullmatch(r'/api/morning-sheets/(\d+)/download', path)
+            if match:
+                row = self.service.sheets.row(int(match[1]))
+                if not row:
+                    raise FileNotFoundError('晨间练习不存在')
+                return self.file(self.service.sheets.pdf(row['id']), 'application/pdf', sheet_filename(row['study_date']))
             if path == "/api/export.json":
                 result = self.service.export()
                 result["notes"] = [public_note(note) for note in result["notes"]]
@@ -316,6 +323,17 @@ class Handler(BaseHTTPRequestHandler):
             zone = body.get('timezone', self.service.settings()['daily_summary_timezone'])
             day = self.service.daily.validate(body.get('date'), zone)
             return self.json(self.service.enqueue('daily_summary', dict(day=day, zone=zone)), 202)
+        match = re.fullmatch(r'/api/daily-summaries/(\d+)/sheet', path)
+        if match:
+            self.service.sheets.validate_create(int(match[1]))
+            return self.json(self.service.enqueue('morning_sheet_build', dict(summary_id=int(match[1]), manual=True)), 202)
+        match = re.fullmatch(r'/api/morning-sheets/(\d+)/send', path)
+        if match:
+            row = self.service.sheets.row(int(match[1]))
+            if not row:
+                raise FileNotFoundError('晨间练习不存在')
+            self.service.sheets.validate_send(row)
+            return self.json(self.service.enqueue('morning_sheet', dict(id=row['id'], manual=True)), 202)
         if path == "/api/folders/create":
             return self.json(self.service.enqueue("mkdir", folder_path(body.get("path"))), 202)
         if path == "/api/documents/move":

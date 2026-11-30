@@ -179,10 +179,12 @@ class SyncerCase(unittest.TestCase):
         status,body=self.request('/',host='192.0.2.10:4387')
         self.assertEqual(status,200)
         self.assertIn('访问口令'.encode(),body)
-        for path in ['/api/state','/api/notes','/api/channels','/api/folders','/api/export.json','/api/backup.sqlite3','/app.js','/api/daily-summaries','/api/daily-summaries/1/download']:
+        for path in ['/api/state','/api/notes','/api/channels','/api/folders','/api/export.json','/api/backup.sqlite3','/app.js','/api/daily-summaries','/api/daily-summaries/1/download','/api/morning-sheets/1/download']:
             self.assertEqual(self.request(path,host='192.0.2.10:4387')[0],401)
         self.assertEqual(self.request('/api/sync','POST',host='192.0.2.10:4387')[0],401)
         self.assertEqual(self.request('/api/daily-summaries/generate','POST',{'date':'2020-04-01'},host='192.0.2.10:4387')[0],401)
+        for path in ['/api/morning-sheets/1/send','/api/daily-summaries/1/sheet']:
+            self.assertEqual(self.request(path,'POST',{},host='192.0.2.10:4387')[0],401)
         self.assertEqual(self.service.store.query('SELECT * FROM jobs'),[])
 
     def test_web_login_session_cookie_and_logout(self):
@@ -815,6 +817,46 @@ class SyncerCase(unittest.TestCase):
         self.assertIn('未调用 AI'.encode(),body)
         self.assertEqual(self.request('/api/daily-summaries/99999')[0],404)
 
+    def test_morning_sheet_routes_validate_queue_and_download(self):
+        self.service.save_settings({'daily_summary_timezone':'UTC'})
+        insert=lambda day,status:self.service.store.execute('''INSERT INTO daily_summaries(study_date,timezone,status,note_count,markdown,created_at,updated_at)
+            VALUES(?,'UTC',?,1,'## 学习概览\n\n内容','2020-04-02T00:00:00Z','2020-04-02T00:00:00Z')''',(day,status))
+        summary,bare,empty=insert('2020-04-01','ready'),insert('2020-03-31','ready'),insert('2020-03-30','empty')
+        sheet=self.service.store.execute("INSERT INTO morning_sheets(summary_id,drill_status,drill,created_at,updated_at) VALUES(?,'ready','[]','x','x')",(summary,))
+        self.assertEqual(self.request('/api/morning-sheets/999/send','POST',{})[0],404)
+        self.assertEqual(self.request('/api/daily-summaries/999/sheet','POST',{})[0],404)
+        status,body=self.request(f'/api/morning-sheets/{sheet}/send','POST',{})
+        self.assertEqual(status,400)
+        self.assertIn('设备目录'.encode(),body)
+        self.service.save_settings({'morning_sheet_folder':'Document/晨间练习'})
+        status,body=self.request(f'/api/morning-sheets/{sheet}/send','POST',{},origin='https://evil.example')
+        self.assertEqual(status,403)
+        self.assertEqual(self.request(f'/api/morning-sheets/{sheet}/send','POST',{})[0],202)
+        self.assertFalse(json.loads(self.request(f'/api/morning-sheets/{sheet}/send','POST',{})[1])['queued'])
+        _,kind,argument,_=self.service.tasks.get_nowait()
+        self.assertEqual((kind,argument),('morning_sheet',{'id':sheet,'manual':True}))
+        self.assertEqual(self.request(f'/api/daily-summaries/{summary}/sheet','POST',{})[0],400)
+        self.assertEqual(self.request(f'/api/daily-summaries/{empty}/sheet','POST',{})[0],400)
+        self.assertEqual(self.request(f'/api/daily-summaries/{bare}/sheet','POST',{})[0],202)
+        _,kind,argument,_=self.service.model_tasks.get_nowait()
+        self.assertEqual((kind,argument),('morning_sheet_build',{'summary_id':bare,'manual':True}))
+        with patch('app.morning_sheet.render_sheet',return_value=b'%PDF-1.4 sheet') as render:
+            status,body=self.request(f'/api/morning-sheets/{sheet}/download')
+            self.assertEqual((status,body),(200,b'%PDF-1.4 sheet'))
+            self.assertIn('Content-Type: application/pdf',self.last_headers)
+            self.assertIn('attachment; filename="morning-sheet-2020-04-01.pdf"',self.last_headers)
+            self.request(f'/api/morning-sheets/{sheet}/download')
+            render.assert_called_once()
+        self.assertEqual(self.request('/api/morning-sheets/999/download')[0],404)
+        status,payload=self.request('/api/daily-summaries?date=2020-04-01')
+        self.assertEqual(json.loads(payload)['selected']['sheet']['id'],sheet)
+        self.assertIsNone(json.loads(self.request('/api/daily-summaries?date=2020-03-31')[1])['selected']['sheet'])
+        self.assertEqual(json.loads(self.request('/api/export.json')[1])['daily_summaries'][0]['sheet']['id'],sheet)
+        self.service.store.execute("UPDATE morning_sheets SET delivery='delivered'")
+        status,body=self.request(f'/api/morning-sheets/{sheet}/send','POST',{})
+        self.assertEqual(status,400)
+        self.assertIn('不会重复发送'.encode(),body)
+
     def test_upload_rejects_invalid_pdf_and_only_queues_valid_file(self):
         self.assertEqual(self.request('/api/upload','POST',raw=b'not a PDF',filename='test.pdf')[0],400)
         status,body=self.request('/api/upload','POST',raw=self.pdf.read_bytes(),filename='test.pdf')
@@ -1306,6 +1348,13 @@ class ModelTests(unittest.TestCase):
         client.answer(note,[])
         context=json.loads(client.completion.call_args.args[0][1]['content'][0]['text'])
         self.assertEqual(context['source_text'],'')
+        # Extracted text wraps the stem and puts options on their own rows; the anchor still locates it.
+        note.update(source_text='unrelated prefix '*1000+'1. 「肩」の読み方として正しいも\nのはどれですか。\nA   かた B   せ\n'+' trailing '*1000,
+                    anchor='「肩」の読み方として正しいものはどれですか。 A かた B せ')
+        client.answer(note,[])
+        context=json.loads(client.completion.call_args.args[0][1]['content'][0]['text'])
+        self.assertIn('正しいも\nのはどれですか。\nA   かた B   せ',context['source_text'])
+        self.assertLess(len(context['source_text']),2000)
 
     def test_exercise_review_preserves_wrong_and_correct_answers(self):
         correct=exercise_review(question_ref='第2题',user_answer='B. 5',verdict='correct',explanation='2 + 3 = 5，选择正确。')

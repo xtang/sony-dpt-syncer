@@ -19,6 +19,7 @@ Sync documents and annotations from your reader, turn handwritten questions into
 - **Keep notes continuous.** Adding strokes preserves the note’s identity. Splits and merges retain history; changed, manually confirmed text requires reconfirmation instead of being overwritten.
 - **Organize and archive.** Create device folders, move PDFs with backup and read-back verification, ignore notes without deleting them, and export Markdown, JSON, or a database backup.
 - **Review yesterday’s learning.** Enable a daily AI summary at a configurable time (default 05:00, Asia/Shanghai). Summaries are saved in the database, available by date, and downloadable as Markdown. Automatic summaries are off by default.
+- **Practise on the reader.** Optionally send a PDF morning sheet each day: yesterday’s summary, a short drill that favours wrong or uncertain answers, and an answer key on the last page. It goes to a synced folder once the reader is awake, exactly once, so circled and handwritten answers are synced, reviewed, and included in the next day’s summary. Off by default.
 
 ## A closer look
 

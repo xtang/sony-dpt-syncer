@@ -123,6 +123,33 @@ assert(element('#daily-content').innerHTML.includes('正在排队或生成'));
 run('renderDailySummary(null)');
 assert(!element('#generate-daily').disabled);
 
+// Morning sheet: status, PDF download and a send button that disappears once delivered.
+for (const name of ['morning_sheet_enabled','morning_sheet_folder','morning_sheet_focus']) assert(html.includes(`name="${name}"`),name);
+assert(!/JLPT|日语|日本語/.test(html),'the sheet settings do not assume a subject');
+context.sheetFixture={...context.summaryFixture,markdown:'## 概览',sources:[],sheet:{id:3,drill_status:'ready',drill:[{},{}],delivery:'waiting',error:'<img src=x onerror=bad()>',remote_path:'',drill_error:''}};
+run('state.app={settings:{morning_sheet_enabled:true},jobs:[]};renderDailySummary(sheetFixture)');
+let sheetMarkup=element('#daily-content').innerHTML;
+for (const text of ['晨间练习','2 道练习题','等待发送到阅读器','/api/morning-sheets/3/download','data-action="send-sheet" data-sheet="3"','立即发送到阅读器','联网后自动发送','&lt;img']) assert(sheetMarkup.includes(text),text);
+assert(!sheetMarkup.includes('<img src=x'));
+run('renderDailySummary({...sheetFixture,sheet:{...sheetFixture.sheet,delivery:"delivered",error:"",remote_path:"Document/晨间/morning-sheet-2020-04-01.pdf",delivered_at:"2020-04-02T00:00:00Z"}})');
+sheetMarkup=element('#daily-content').innerHTML;
+assert(sheetMarkup.includes('已送达阅读器') && sheetMarkup.includes('Document/晨间/morning-sheet-2020-04-01.pdf'));
+assert(sheetMarkup.includes('下载 PDF') && !sheetMarkup.includes('data-action="send-sheet"'),'a delivered sheet cannot be sent again');
+run('renderDailySummary({...sheetFixture,sheet:{...sheetFixture.sheet,delivery:"stale",drill_status:"error",drill:[],drill_error:"模型 <b>超时</b>"}})');
+sheetMarkup=element('#daily-content').innerHTML;
+for (const text of ['只包含总结','次日未能送达','模型 &lt;b&gt;超时','data-action="send-sheet"']) assert(sheetMarkup.includes(text),text);
+assert(!sheetMarkup.includes('联网后自动发送'),'stale sheets are not promised an automatic retry');
+run('renderDailySummary({...sheetFixture,sheet:{...sheetFixture.sheet,drill_status:"building"}},false,true)');
+sheetMarkup=element('#daily-content').innerHTML;
+assert(sheetMarkup.includes('练习题生成中') && !sheetMarkup.includes('下载 PDF') && sheetMarkup.includes('send-sheet" data-sheet="3" disabled'));
+run('renderDailySummary({...sheetFixture,sheet:null})');
+assert(element('#daily-content').innerHTML.includes('data-action="build-sheet" data-summary="7"'));
+run('renderDailySummary({...sheetFixture,status:"empty",sheet:null})');
+assert(!element('#daily-content').innerHTML.includes('晨间练习'),'empty days have no sheet');
+run('state.app.settings.morning_sheet_enabled=false;renderDailySummary(sheetFixture)');
+assert(element('#daily-content').innerHTML.includes('自动发送已关闭'));
+run('state.app=null');
+
 // PDF tree: document rows, unread/count pills, nested notes, loading state.
 context.sampleChannels=[{id:'a'.repeat(24),title:'系统设计 <img src=x>',remote_path:'Document/design.pdf',notes:3,unread:2,needs_review:1,last_activity:'2026-11-12T10:00:00Z',last_snippet:'接口与实现片段'},
   {id:'b'.repeat(24),title:'阅读材料',remote_path:'Document/book.pdf',notes:1,unread:0,needs_review:0,last_activity:'2026-11-11T10:00:00Z',last_snippet:'标记内容'}];
@@ -235,6 +262,15 @@ assert.equal(elements.get('#move-files-button').disabled,true);
   await run('loadDailySummaries()');
   assert.equal(element('#daily-date').value,'2020-03-30','explicit historical date stays selected');
   run('state.view="notes";dailyDateChosen=false');
+  // Sheet buttons post to their own routes and refresh the card.
+  const sheetPosts=[];
+  context.sheetApi=async(path,body)=>{ if (body!==undefined) { sheetPosts.push(path); return {queued:true}; } return {items:[],selected:null,yesterday:'2020-04-01',timezone:'UTC'}; };
+  run('api=sheetApi;state.view="report";state.app={settings:{},jobs:[]};refreshState=async()=>{}');
+  const sheetClick=dataset=>listeners.get('click')({target:{closest:()=>({dataset})}});
+  await sheetClick({action:'send-sheet',sheet:'3'});
+  await sheetClick({action:'build-sheet',summary:'7'});
+  assert.deepEqual(sheetPosts,['/api/morning-sheets/3/send','/api/daily-summaries/7/sheet']);
+  run('state.view="notes";state.app=null');
   const requests=[];
   const entries=[{...context.sampleNote,title:'First document note'},
     {...context.sampleNote,id:10,answer_id:10,title:'Another unread note'},
